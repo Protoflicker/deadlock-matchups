@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<style>body{margin:0;background:#10130d;color:#ffefd7;font:18px/38px sans-serif;text-align:center;white-space:nowrap;overflow:hidden}</style>
+</head>
+<body>Loading live matchups<script>
+// Opened by matchups.js in a web panel, sends the stats back through the title.
+// Same math as stats.py, change both. If the format of the line changes, make a live-3.html and keep
+// this one for older versions of the mod.
+"use strict";
+const DAY = 86400;
+const API = "https://api.deadlock-api.com/";
+
+// only the daily win rates are up to the hour, the rest is slow to query and ends at midnight UTC
+const questions = until => {
+  const midnight = until - until % DAY;
+  const ranked = (address, end, more) => API + "v1/analytics/" + address + "?match_mode=ranked&min_unix_timestamp=" + (end - 30 * DAY) +
+    "&max_unix_timestamp=" + end + "&" + more;
+  return {
+    heroes: API + "v1/assets/heroes?only_active=true",
+    posts: API + "v2/patches",
+    days: ranked("hero-stats", until, "bucket=start_time_day"),
+    ranks: ranked("hero-stats", midnight, "bucket=avg_badge"),
+    foes: ranked("hero-counter-stats", midnight, "same_lane_filter=false"),
+    laneFoes: ranked("hero-counter-stats", midnight, "same_lane_filter=true"),
+    friends: ranked("hero-synergy-stats", midnight, "same_lane_filter=false"),
+    laneFriends: ranked("hero-synergy-stats", midnight, "same_lane_filter=true"),
+    lanes: ranked("lane-matchup-stats", midnight, "sample_time_s=540&min_matches=20&group_by=hero_ids%2Cenemy_hero_ids"),
+  };
+};
+
+const logit = p => Math.log(p / (1 - p));
+const chance = z => 1 / (1 + Math.exp(-z));
+
+const heroes = rows => rows
+  .filter(h => !h.disabled && (h.development_state || "release") === "release" && h.player_selectable !== false)
+  .map(h => {
+    const picture = /\/([a-z0-9_]+)_sm\.png/.exec((h.images || {}).icon_image_small || "");
+    return { id: h.id, class: h.class_name, name: h.name, picture: picture ? picture[1] : h.class_name.replace("hero_", "") };
+  })
+  .sort((a, b) => a.id - b.id);
+
+const updates = (posts, pool) => {
+  const out = new Map();
+  posts.filter(post => post.title.indexOf("Street Brawl") < 0).forEach(post => {
+    const text = post.content.replace(/<[^>]+>/g, "\n").replace(/&nbsp;/g, " ").replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, "&");
+    const changes = text.split("\n").map(line => line.trim()).filter(line => line[0] === "-").map(line => line.slice(1).trim());
+    if (changes.length < 5) return;
+    const day = Date.parse(post.pub_date.slice(0, 10) + "T00:00:00Z") / 1000, named = out.get(day) || new Set();
+    pool.forEach((h, i) => { if (changes.some(line => line.startsWith(h.name + ":"))) named.add(i); });
+    out.set(day, named);
+  });
+  return out;
+};
+
+const levels = (rows, place, changed) => {
+  const days = new Map();
+  rows.forEach(r => {
+    if (!place.has(r.hero_id)) return;
+    if (!days.has(r.bucket)) days.set(r.bucket, new Map());
+    days.get(r.bucket).set(place.get(r.hero_id), r);
+  });
+  const value = new Array(place.size).fill(0), doubt = value.map(() => 0.15 ** 2);
+  [...days.keys()].sort((a, b) => a - b).forEach(day => {
+    const named = [day, day - DAY].filter(d => changed.has(d)).map(d => changed.get(d));
+    value.forEach((_, i) => {
+      doubt[i] += 0.015 ** 2;
+      if (named.length) doubt[i] += (named.some(n => n.has(i)) ? 0.08 : 0.03) ** 2;
+      const r = days.get(day).get(i);
+      if (!r || r.matches < 20) return;
+      const weight = doubt[i] / (doubt[i] + 4 / r.matches + 0.01 ** 2);
+      value[i] += weight * (logit((r.wins + 5) / (r.matches + 10)) - value[i]);
+      doubt[i] *= 1 - weight;
+    });
+  });
+  return value;
+};
+
+const rankParts = (rows, place) => {
+  const blank = () => Array.from({ length: 13 }, () => new Array(place.size).fill(0)), won = blank(), played = blank();
+  rows.forEach(r => {
+    const rank = Math.floor(r.bucket / 10), i = place.get(r.hero_id);
+    if (i !== undefined && rank >= 1 && rank <= 11) { won[rank][i] += r.wins; played[rank][i] += r.matches; }
+  });
+  const sum = (from, i, list) => list.reduce((s, k) => s + from[k][i], 0), all = won.map((_, k) => k);
+  return all.slice(1, 12).map(rank => won[0].map((_, i) => {
+    const middle = logit((sum(won, i, all) + 10) / (sum(played, i, all) + 20)), near = [rank - 1, rank, rank + 1];
+    return logit((sum(won, i, near) + 12000 * chance(middle)) / (sum(played, i, near) + 12000)) - middle;
+  }));
+};
+
+const table = (rows, first, second, place, mirrored) => {
+  const size = place.size, won = new Array(size * size).fill(0), played = won.slice();
+  rows.forEach(r => {
+    const a = place.get(r[first]), b = place.get(r[second]);
+    if (a === undefined || b === undefined || a === b) return;
+    (mirrored ? [a * size + b, b * size + a] : [a * size + b]).forEach(k => { won[k] = r.wins; played[k] = r.matches_played; });
+  });
+  return { won, played };
+};
+const minus = (a, b) => ({ won: a.won.map((v, k) => v - b.won[k]), played: a.played.map((v, k) => v - b.played[k]) });
+
+const effects = (pairs, expected, size) => {
+  const raw = [];
+  pairs.played.forEach((n, k) => {
+    if (n >= 30) raw.push([k, logit((pairs.won[k] + 5) / (n + 10)) - expected(Math.floor(k / size), k % size), 4 / n]);
+  });
+  const spread = Math.max(raw.reduce((s, r) => s + r[1] * r[1] - r[2], 0) / raw.length, 1e-6), out = new Array(size * size).fill(0);
+  raw.forEach(([k, d, v]) => { out[k] = d * spread / (spread + v); });
+  return out;
+};
+
+const laneSouls = (rows, place) => {
+  const size = place.size, left = [], weight = [], users = new Map();
+  const use = (key, row, sign) => { if (!users.has(key)) users.set(key, []); users.get(key).push([row, sign]); };
+  const pair = (kind, x, y) => kind + Math.min(x, y) + "," + Math.max(x, y);
+  rows.forEach(r => {
+    const mine = r.hero_ids, theirs = r.enemy_hero_ids;
+    if (!(mine[0] < theirs[0] || (mine[0] === theirs[0] && mine[1] < theirs[1])) || !r.sample_matches) return;
+    const [a, b, c, d] = mine.concat(theirs).map(h => place.get(h));
+    if ([a, b, c, d].includes(undefined)) return;
+    const row = left.length;
+    left.push(r.net_worth_diff);
+    weight.push(r.sample_matches);
+    [[a, 1], [b, 1], [c, -1], [d, -1]].forEach(([h, sign]) => use("h" + h, row, sign));
+    [a, b].forEach(x => [c, d].forEach(y => { if (x !== y) use(pair("a", x, y), row, x < y ? 1 : -1); }));
+    use(pair("b", a, b), row, 1);
+    use(pair("b", c, d), row, -1);
+  });
+  const pull = { h: (2300 / 400) ** 2, a: (2300 / 100) ** 2, b: (2300 / 60) ** 2 }, value = new Map(), total = new Map();
+  users.forEach((list, key) => { value.set(key, 0); total.set(key, list.reduce((s, u) => s + weight[u[0]], 0) + pull[key[0]]); });
+  for (let round = 0; round < 14; round++) {
+    users.forEach((list, key) => {
+      let sum = -pull[key[0]] * value.get(key);
+      for (const [row, sign] of list) sum += weight[row] * sign * left[row];
+      const step = sum / total.get(key);
+      value.set(key, value.get(key) + step);
+      for (const [row, sign] of list) left[row] -= sign * step;
+    });
+  }
+  const hero = Array.from({ length: size }, (_, h) => value.get("h" + h) || 0), middle = hero.reduce((a, b) => a + b, 0) / size;
+  const against = new Array(size * size).fill(0), beside = against.slice();
+  value.forEach((v, key) => {
+    if (key[0] === "h") return;
+    const [x, y] = key.slice(1).split(",").map(Number);
+    if (key[0] === "a") { against[x * size + y] = v; against[y * size + x] = -v; } else beside[x * size + y] = beside[y * size + x] = v;
+  });
+  return { hero: hero.map(h => h - middle), against, beside };
+};
+
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+const work = (rows, until) => {
+  const pool = heroes(rows.heroes), size = pool.length, place = new Map(pool.map((h, i) => [h.id, i]));
+  const now = levels(rows.days, place, updates(rows.posts, pool));
+  const won = new Array(size).fill(0), played = won.slice();
+  rows.days.forEach(r => { const i = place.get(r.hero_id); if (i !== undefined) { won[i] += r.wins; played[i] += r.matches; } });
+  const s = won.map((w, i) => logit((w + 10) / (played[i] + 20)));
+  const versus = (a, b) => s[a] - s[b], together = (a, b) => s[a] + s[b];
+  const foes = table(rows.foes, "hero_id", "enemy_hero_id", place), lane = table(rows.laneFoes, "hero_id", "enemy_hero_id", place);
+  const friends = table(rows.friends, "hero_id1", "hero_id2", place, true), partner = table(rows.laneFriends, "hero_id1", "hero_id2", place, true);
+  const souls = laneSouls(rows.lanes, place);
+
+  let text = "";
+  const two = v => { const n = Math.max(0, Math.min(4095, Math.floor(v + 0.5) + 2048)); text += LETTERS[n >> 6] + LETTERS[n & 63]; };
+  const half = (square, by) => { for (let a = 0; a < size; a++) for (let b = a + 1; b < size; b++) two(square[a * size + b] * by); };
+  [now].concat(rankParts(rows.ranks, place).map(part => part.map((v, i) => now[i] + v))).forEach(row => row.forEach(v => two(v * 1000)));
+  half(effects(lane, versus, size), 1000);
+  half(effects(minus(foes, lane), versus, size), 1000);
+  half(effects(partner, together, size), 1000);
+  half(effects(minus(friends, partner), together, size), 1000);
+  souls.hero.forEach(two);
+  half(souls.against, 1);
+  half(souls.beside, 1);
+  const names = pool.map(h => [h.id, h.class, encodeURIComponent(h.name), h.picture].join(",")).join(";");
+  return ["2", until, Math.round(played.reduce((a, b) => a + b, 0) / 12), names, text].join("/");
+};
+
+const pause = ms => new Promise(done => setTimeout(done, ms));
+
+// if the site is busy, take the numbers from an hour or a day ago
+const ask = async (name, until, end) => {
+  for (const back of [0, 3600, DAY]) {
+    for (let turn = 0; turn < 2; turn++) {
+      let wait = 2;
+      try {
+        const answer = await fetch(questions(until - back)[name], { signal: end });
+        if (answer.ok) return [await answer.json(), back];
+        wait = answer.status === 504 ? 60 : Number(answer.headers.get("Retry-After")) || wait;
+      } catch (e) {
+        if (end.aborted) throw new Error("no answer in time");
+      }
+      if (wait > 10) break;
+      await pause(wait * 1000);
+    }
+  }
+  throw new Error("no answer to " + name);
+};
+
+// the game cuts titles at 4096 characters
+const tell = async line => {
+  const size = 3900, parts = Math.ceil(line.length / size);
+  for (let round = 0; round < 20; round++) {
+    for (let i = 0; i < parts; i++) {
+      document.title = ["matchups", i, parts, line.slice(i * size, i * size + size)].join("|");
+      await pause(300);
+    }
+  }
+};
+
+const run = async () => {
+  const until = Math.floor(Date.now() / 3600000) * 3600, names = Object.keys(questions(until)), rows = {}, stop = new AbortController();
+  let back = 0;
+  setTimeout(() => stop.abort(), 60000);
+  const next = async () => {
+    for (let name = names.shift(); name; name = names.shift()) {
+      const [answer, older] = await ask(name, until, stop.signal);
+      rows[name] = answer;
+      if (name === "days") back = older;
+    }
+  };
+  try {
+    await Promise.all([next(), next(), next(), next()]); // four at a time
+    await tell(work(rows, until - back));
+  } catch (e) {
+    document.title = "matchups|failed|" + String(e && e.message || e).slice(0, 200);
+  }
+};
+if (typeof document !== "undefined") run();
+</script>
+</body>
+</html>
